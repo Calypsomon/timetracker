@@ -2,15 +2,24 @@
 // Build with build.cmd (uses the C# compiler that ships with Windows / .NET Framework 4.x).
 using System;
 using System.Collections.Generic;
+using System.Diagnostics;
 using System.Globalization;
 using System.IO;
 using System.Linq;
+using System.Net.Security;
+using System.Net.Sockets;
 using System.Runtime.InteropServices;
+using System.Security.Authentication;
+using System.Security.Cryptography;
+using System.Text;
+using System.Text.RegularExpressions;
 using System.Threading;
+using System.Threading.Tasks;
 using System.Web.Script.Serialization;
 using System.Windows;
 using System.Windows.Controls;
 using System.Windows.Controls.Primitives;
+using System.Windows.Documents;
 using System.Windows.Input;
 using System.Windows.Interop;
 using System.Windows.Markup;
@@ -67,6 +76,245 @@ namespace TimeTracker
             string tmp = FilePath + ".tmp";
             File.WriteAllText(tmp, new JavaScriptSerializer().Serialize(d));
             if (File.Exists(FilePath)) File.Replace(tmp, FilePath, null); else File.Move(tmp, FilePath);
+        }
+    }
+
+    // ----------------------------------------------------------------- gmail
+
+    public class MailItem
+    {
+        public string From, Subject, Url;
+        public DateTime Date;
+    }
+
+    public class MailResult
+    {
+        public int Unread;
+        public List<MailItem> Items = new List<MailItem>();
+        public string Error;
+        public DateTime Checked = DateTime.Now;
+    }
+
+    public class ImapException : Exception { public ImapException(string m) : base(m) { } }
+
+    class ImapResponse
+    {
+        public string Text = "";
+        public List<string> Literals = new List<string>();
+    }
+
+    // minimal IMAP client (just enough to read unread mails from imap.gmail.com)
+    class Imap : IDisposable
+    {
+        readonly TcpClient tcp;
+        readonly SslStream ssl;
+        int tag;
+
+        public Imap()
+        {
+            tcp = new TcpClient { ReceiveTimeout = 20000, SendTimeout = 20000 };
+            tcp.Connect("imap.gmail.com", 993);
+            ssl = new SslStream(tcp.GetStream());
+            ssl.AuthenticateAsClient("imap.gmail.com", null, SslProtocols.Tls12, true);
+            ReadLine(); // greeting
+        }
+
+        string ReadLine()
+        {
+            var ms = new MemoryStream();
+            int prev = -1;
+            while (true)
+            {
+                int b = ssl.ReadByte();
+                if (b < 0) throw new IOException("Verbindung getrennt");
+                if (prev == '\r' && b == '\n')
+                {
+                    var arr = ms.ToArray();
+                    return Encoding.UTF8.GetString(arr, 0, arr.Length - 1);
+                }
+                ms.WriteByte((byte)b);
+                prev = b;
+            }
+        }
+
+        byte[] ReadBytes(int n)
+        {
+            var buf = new byte[n];
+            int off = 0;
+            while (off < n)
+            {
+                int r = ssl.Read(buf, off, n - off);
+                if (r <= 0) throw new IOException("Verbindung getrennt");
+                off += r;
+            }
+            return buf;
+        }
+
+        // sends a command, returns the untagged responses, throws ImapException on NO/BAD
+        public List<ImapResponse> Cmd(string command)
+        {
+            string t = "A" + (++tag);
+            var bytes = Encoding.UTF8.GetBytes(t + " " + command + "\r\n");
+            ssl.Write(bytes, 0, bytes.Length);
+            ssl.Flush();
+
+            var list = new List<ImapResponse>();
+            ImapResponse cur = null;
+            while (true)
+            {
+                string line = ReadLine();
+                if (cur == null)
+                {
+                    if (line.StartsWith(t + " "))
+                    {
+                        string rest = line.Substring(t.Length + 1);
+                        if (!rest.StartsWith("OK")) throw new ImapException(rest);
+                        return list;
+                    }
+                    cur = new ImapResponse();
+                }
+                cur.Text += line;
+                var m = Regex.Match(line, @"\{(\d+)\}$");
+                if (m.Success) { cur.Literals.Add(Encoding.UTF8.GetString(ReadBytes(int.Parse(m.Groups[1].Value)))); continue; }
+                list.Add(cur);
+                cur = null;
+            }
+        }
+
+        public void Dispose() { ssl.Dispose(); tcp.Close(); }
+    }
+
+    public static class Gmail
+    {
+        static string CredPath { get { return System.IO.Path.Combine(System.IO.Path.GetDirectoryName(Store.FilePath), "gmail.dat"); } }
+
+        // credentials are encrypted with Windows DPAPI (only this Windows user can decrypt them)
+        public static bool LoadCredentials(out string user, out string pass)
+        {
+            user = pass = null;
+            try
+            {
+                if (!File.Exists(CredPath)) return false;
+                string raw = Encoding.UTF8.GetString(ProtectedData.Unprotect(File.ReadAllBytes(CredPath), null, DataProtectionScope.CurrentUser));
+                int i = raw.IndexOf('\n');
+                if (i < 0) return false;
+                user = raw.Substring(0, i);
+                pass = raw.Substring(i + 1);
+                return true;
+            }
+            catch { user = pass = null; return false; }
+        }
+
+        public static void SaveCredentials(string user, string pass)
+        {
+            Directory.CreateDirectory(System.IO.Path.GetDirectoryName(CredPath));
+            File.WriteAllBytes(CredPath, ProtectedData.Protect(Encoding.UTF8.GetBytes(user + "\n" + pass), null, DataProtectionScope.CurrentUser));
+        }
+
+        public static void DeleteCredentials() { if (File.Exists(CredPath)) File.Delete(CredPath); }
+
+        public static MailResult Fetch(string user, string pass, int max)
+        {
+            var res = new MailResult();
+            try
+            {
+                using (var imap = new Imap())
+                {
+                    try { imap.Cmd("LOGIN " + Quote(user) + " " + Quote(pass)); }
+                    catch (ImapException) { res.Error = "Anmeldung fehlgeschlagen – stimmen Adresse und App-Passwort?"; return res; }
+
+                    imap.Cmd("EXAMINE INBOX"); // read-only: mails stay unread
+                    var uids = new List<long>();
+                    foreach (var r in imap.Cmd("UID SEARCH UNSEEN"))
+                        if (r.Text.StartsWith("* SEARCH"))
+                            foreach (var p in r.Text.Substring(8).Split(new[] { ' ' }, StringSplitOptions.RemoveEmptyEntries))
+                            {
+                                long u;
+                                if (long.TryParse(p, out u)) uids.Add(u);
+                            }
+                    res.Unread = uids.Count;
+
+                    var take = uids.OrderByDescending(u => u).Take(max).ToList();
+                    if (take.Count > 0)
+                    {
+                        string cmd = "UID FETCH " + string.Join(",", take) + " (UID X-GM-MSGID INTERNALDATE BODY.PEEK[HEADER.FIELDS (FROM SUBJECT)])";
+                        foreach (var r in imap.Cmd(cmd))
+                        {
+                            if (r.Text.IndexOf(" FETCH ", StringComparison.Ordinal) < 0) continue;
+                            string header = r.Literals.Count > 0 ? r.Literals[0] : "";
+                            var item = new MailItem { From = Sender(HeaderValue(header, "From")), Subject = HeaderValue(header, "Subject") };
+                            if (item.Subject.Length == 0) item.Subject = "(kein Betreff)";
+                            var d = Regex.Match(r.Text, "INTERNALDATE \"([^\"]+)\"");
+                            item.Date = d.Success ? ParseDate(d.Groups[1].Value) : DateTime.MinValue;
+                            var id = Regex.Match(r.Text, @"X-GM-MSGID (\d+)");
+                            item.Url = "https://mail.google.com/mail/u/" + Uri.EscapeDataString(user) + "/#inbox" +
+                                       (id.Success ? "/" + ulong.Parse(id.Groups[1].Value).ToString("x") : "");
+                            res.Items.Add(item);
+                        }
+                        res.Items = res.Items.OrderByDescending(m => m.Date).ToList();
+                    }
+                    try { imap.Cmd("LOGOUT"); } catch { }
+                }
+            }
+            catch (Exception ex) { res.Error = "Keine Verbindung zu Gmail (" + ex.Message + ")"; }
+            return res;
+        }
+
+        static string Quote(string s) { return "\"" + s.Replace("\\", "\\\\").Replace("\"", "\\\"") + "\""; }
+
+        static string HeaderValue(string header, string name)
+        {
+            header = Regex.Replace(header, @"\r?\n[ \t]+", " ");
+            var m = Regex.Match(header, "^" + name + @":[ \t]*(.*?)\r?$", RegexOptions.Multiline | RegexOptions.IgnoreCase);
+            return m.Success ? DecodeWords(m.Groups[1].Value.Trim()) : "";
+        }
+
+        static string Sender(string from)
+        {
+            var m = Regex.Match(from, "^\\s*\"?([^\"<]*?)\"?\\s*<([^>]+)>");
+            if (!m.Success) return from;
+            return m.Groups[1].Value.Trim().Length > 0 ? m.Groups[1].Value.Trim() : m.Groups[2].Value;
+        }
+
+        // RFC 2047 encoded words, e.g. =?UTF-8?B?...?= / =?ISO-8859-1?Q?...?=
+        static string DecodeWords(string s)
+        {
+            s = Regex.Replace(s, @"(\?=)\s+(=\?)", "$1$2");
+            return Regex.Replace(s, @"=\?([^?]+)\?([BbQq])\?([^?]*)\?=", m =>
+            {
+                try
+                {
+                    var enc = Encoding.GetEncoding(m.Groups[1].Value.Split('*')[0]);
+                    string t = m.Groups[3].Value;
+                    byte[] bytes;
+                    if (m.Groups[2].Value.ToUpperInvariant() == "B") bytes = Convert.FromBase64String(t);
+                    else
+                    {
+                        var ms = new MemoryStream();
+                        t = t.Replace('_', ' ');
+                        for (int i = 0; i < t.Length; i++)
+                        {
+                            if (t[i] == '=' && i + 2 < t.Length) { ms.WriteByte(Convert.ToByte(t.Substring(i + 1, 2), 16)); i += 2; }
+                            else ms.WriteByte((byte)t[i]);
+                        }
+                        bytes = ms.ToArray();
+                    }
+                    return enc.GetString(bytes);
+                }
+                catch { return m.Value; }
+            });
+        }
+
+        // IMAP INTERNALDATE, e.g. " 4-Dec-2026 10:00:00 +0100"
+        static DateTime ParseDate(string s)
+        {
+            var m = Regex.Match(s.Trim(), @"^(\d{1,2})-(\w{3})-(\d{4}) (\d{2}):(\d{2}):(\d{2}) ([+-])(\d{2})(\d{2})$");
+            if (!m.Success) return DateTime.MinValue;
+            int month = "JanFebMarAprMayJunJulAugSepOctNovDec".IndexOf(m.Groups[2].Value, StringComparison.OrdinalIgnoreCase) / 3 + 1;
+            var offset = new TimeSpan(int.Parse(m.Groups[8].Value), int.Parse(m.Groups[9].Value), 0);
+            if (m.Groups[7].Value == "-") offset = -offset;
+            return new DateTimeOffset(int.Parse(m.Groups[3].Value), month, int.Parse(m.Groups[1].Value),
+                int.Parse(m.Groups[4].Value), int.Parse(m.Groups[5].Value), int.Parse(m.Groups[6].Value), offset).LocalDateTime;
         }
     }
 
@@ -178,6 +426,7 @@ namespace TimeTracker
           <ControlTemplate.Triggers>
             <Trigger Property='IsMouseOver' Value='True'><Setter TargetName='b' Property='Opacity' Value='0.85'/></Trigger>
             <Trigger Property='IsPressed' Value='True'><Setter TargetName='b' Property='Opacity' Value='0.7'/></Trigger>
+            <Trigger Property='IsEnabled' Value='False'><Setter TargetName='b' Property='Opacity' Value='0.5'/></Trigger>
           </ControlTemplate.Triggers>
         </ControlTemplate>
       </Setter.Value>
@@ -193,6 +442,27 @@ namespace TimeTracker
     <Setter Property='Template'>
       <Setter.Value>
         <ControlTemplate TargetType='TextBox'>
+          <Border x:Name='b' Background='{TemplateBinding Background}' BorderBrush='{TemplateBinding BorderBrush}'
+                  BorderThickness='1' CornerRadius='6'>
+            <ScrollViewer x:Name='PART_ContentHost' Margin='{TemplateBinding Padding}' VerticalAlignment='Center'/>
+          </Border>
+          <ControlTemplate.Triggers>
+            <Trigger Property='IsKeyboardFocused' Value='True'><Setter TargetName='b' Property='BorderBrush' Value='#1f6feb'/></Trigger>
+          </ControlTemplate.Triggers>
+        </ControlTemplate>
+      </Setter.Value>
+    </Setter>
+  </Style>
+  <Style TargetType='PasswordBox'>
+    <Setter Property='Foreground' Value='#e6edf3'/>
+    <Setter Property='Background' Value='#0d1117'/>
+    <Setter Property='BorderBrush' Value='#3d444d'/>
+    <Setter Property='CaretBrush' Value='#e6edf3'/>
+    <Setter Property='Padding' Value='8,0'/>
+    <Setter Property='FontSize' Value='13'/>
+    <Setter Property='Template'>
+      <Setter.Value>
+        <ControlTemplate TargetType='PasswordBox'>
           <Border x:Name='b' Background='{TemplateBinding Background}' BorderBrush='{TemplateBinding BorderBrush}'
                   BorderThickness='1' CornerRadius='6'>
             <ScrollViewer x:Name='PART_ContentHost' Margin='{TemplateBinding Padding}' VerticalAlignment='Center'/>
@@ -381,6 +651,76 @@ namespace TimeTracker
         public void SetTime(string t) { time.Text = t; }
     }
 
+    // ---------------------------------------------------------- gmail dialog
+
+    class GmailDialog : Window
+    {
+        public string User, Pass;
+        public bool Disconnect;
+
+        static TextBlock Caption(string text, double top)
+        {
+            return new TextBlock { Text = text, FontSize = 12, Foreground = Theme.Muted, Margin = new Thickness(0, top, 0, 4) };
+        }
+
+        public GmailDialog(string currentUser)
+        {
+            Title = "Gmail verbinden";
+            Width = 420; SizeToContent = SizeToContent.Height; ResizeMode = ResizeMode.NoResize;
+            WindowStartupLocation = WindowStartupLocation.CenterOwner; ShowInTaskbar = false;
+            Background = Theme.Bg; Foreground = Theme.Text; FontFamily = new FontFamily("Segoe UI");
+            SourceInitialized += (s, e) => Native.DarkTitleBar(new WindowInteropHelper(this).Handle);
+
+            var sp = new StackPanel { Margin = new Thickness(20) };
+            sp.Children.Add(Caption("Gmail-Adresse", 0));
+            var userBox = new TextBox { Height = 32, Text = currentUser ?? "" };
+            sp.Children.Add(userBox);
+            sp.Children.Add(Caption("App-Passwort", 12));
+            var passBox = new PasswordBox { Height = 32 };
+            sp.Children.Add(passBox);
+
+            var hint = new TextBlock { TextWrapping = TextWrapping.Wrap, FontSize = 12, Foreground = Theme.Muted, Margin = new Thickness(0, 10, 0, 0) };
+            hint.Inlines.Add(new Run("Gmail akzeptiert hier nicht dein normales Passwort. Erstelle ein App-Passwort (dafür muss die Bestätigung in zwei Schritten aktiv sein): "));
+            var link = new Hyperlink(new Run("App-Passwort erstellen")) { Foreground = Theme.B("#4493f8") };
+            link.Click += (s, e) => MainWindow.OpenUrl("https://myaccount.google.com/apppasswords");
+            hint.Inlines.Add(link);
+            hint.Inlines.Add(new Run(". Es wird verschlüsselt nur auf diesem PC gespeichert."));
+            sp.Children.Add(hint);
+
+            var error = new TextBlock { Foreground = Theme.B("#f85149"), FontSize = 12, TextWrapping = TextWrapping.Wrap, Margin = new Thickness(0, 10, 0, 0), Visibility = Visibility.Collapsed };
+            sp.Children.Add(error);
+
+            var buttons = new StackPanel { Orientation = Orientation.Horizontal, HorizontalAlignment = HorizontalAlignment.Right, Margin = new Thickness(0, 16, 0, 0) };
+            if (currentUser != null)
+            {
+                var dis = new Button { Content = "Trennen", Margin = new Thickness(0, 0, 8, 0), Foreground = Theme.B("#f85149") };
+                dis.Click += (s, e) => { Disconnect = true; DialogResult = true; };
+                buttons.Children.Add(dis);
+            }
+            var cancel = new Button { Content = "Abbrechen", Margin = new Thickness(0, 0, 8, 0), IsCancel = true };
+            var ok = new Button { Content = "Verbinden", IsDefault = true, Background = Theme.B("#238636"), BorderBrush = Theme.B("#2ea043") };
+            ok.Click += (s, e) =>
+            {
+                string u = userBox.Text.Trim(), p = passBox.Password.Replace(" ", "");
+                if (u.Length == 0 || p.Length == 0) { error.Text = "Bitte Adresse und App-Passwort eingeben."; error.Visibility = Visibility.Visible; return; }
+                ok.IsEnabled = false; ok.Content = "Prüfe …"; error.Visibility = Visibility.Collapsed;
+                Task.Factory.StartNew(() => Gmail.Fetch(u, p, 1)).ContinueWith(t => Dispatcher.BeginInvoke(new Action(() =>
+                {
+                    if (!IsVisible) return;
+                    ok.IsEnabled = true; ok.Content = "Verbinden";
+                    if (t.Result.Error != null) { error.Text = t.Result.Error; error.Visibility = Visibility.Visible; return; }
+                    User = u; Pass = p;
+                    DialogResult = true;
+                })));
+            };
+            buttons.Children.Add(cancel);
+            buttons.Children.Add(ok);
+            sp.Children.Add(buttons);
+            Content = sp;
+            Loaded += (s, e) => { if (currentUser == null) userBox.Focus(); else passBox.Focus(); };
+        }
+    }
+
     // ----------------------------------------------------------- main window
 
     class Card
@@ -412,9 +752,18 @@ namespace TimeTracker
         bool suspended;
         int ticks;
 
+        string gmailUser, gmailPass;
+        MailResult mail;
+        bool mailBusy;
+        Border mailBox;
+        Button mailBtn;
+        DispatcherTimer mailTimer;
+
         public MainWindow()
         {
             data = Store.Load();
+            Gmail.LoadCredentials(out gmailUser, out gmailPass);
+            mailBox = Panel(new Thickness(0, 0, 0, 8));
             Title = "TimeTracker";
             Width = 1200; Height = 880; MinWidth = 1000; MinHeight = 480;
             WindowStartupLocation = WindowStartupLocation.CenterScreen;
@@ -434,6 +783,12 @@ namespace TimeTracker
             timer.Tick += Tick;
             timer.Start();
 
+            RenderMail();
+            mailTimer = new DispatcherTimer { Interval = TimeSpan.FromSeconds(60) };
+            mailTimer.Tick += (s, e) => CheckMail();
+            mailTimer.Start();
+            CheckMail();
+
             SourceInitialized += (s, e) => Native.DarkTitleBar(new WindowInteropHelper(this).Handle);
             Closing += (s, e) => StopTracking();
             SystemEvents.PowerModeChanged += OnPowerModeChanged;
@@ -452,6 +807,10 @@ namespace TimeTracker
 
             var form = new StackPanel { Orientation = Orientation.Horizontal };
             Grid.SetColumn(form, 1);
+
+            mailBtn = new Button { Height = 32, Margin = new Thickness(0, 0, 16, 0) };
+            mailBtn.Click += (s, e) => OpenGmailDialog();
+            form.Children.Add(mailBtn);
 
             nameBox = new TextBox { Width = 240, Height = 32 };
             var placeholder = new TextBlock { Text = "Neue Aktivität …", Foreground = Theme.Muted, FontSize = 13, Margin = new Thickness(10, 0, 0, 0), VerticalAlignment = VerticalAlignment.Center, IsHitTestVisible = false };
@@ -516,7 +875,7 @@ namespace TimeTracker
 
         static Border Panel(Thickness padding)
         {
-            return new Border { BorderBrush = Theme.Border, BorderThickness = new Thickness(1), CornerRadius = new CornerRadius(6), Padding = padding, Margin = new Thickness(0, 0, 0, 16), Background = Theme.Bg };
+            return new Border { Padding = new Thickness(0, padding.Top, 0, padding.Bottom), Margin = new Thickness(0, 0, 0, 16), Background = Theme.Bg };
         }
 
         void BuildList()
@@ -526,6 +885,7 @@ namespace TimeTracker
             builtFor = DateTime.Today;
 
             list.Children.Add(BuildTotalCard());
+            list.Children.Add(mailBox);
             if (data.Activities.Count == 0)
                 list.Children.Add(new TextBlock { Text = "Noch keine Aktivitäten – lege oben rechts deine erste an.", Foreground = Theme.Muted, FontSize = 13, Margin = new Thickness(4, 4, 0, 0) });
             foreach (var a in data.Activities) list.Children.Add(BuildCard(a));
@@ -548,7 +908,7 @@ namespace TimeTracker
             left.Children.Add(Heatmap.Legend(Theme.Greens, 12, totalMap.Root.Width));
 
             weekPanel = new StackPanel();
-            var right = new Border { Child = weekPanel, BorderBrush = Theme.Border, BorderThickness = new Thickness(1, 0, 0, 0), Padding = new Thickness(24, 0, 0, 0), Margin = new Thickness(24, 0, 0, 0), MinWidth = 220 };
+            var right = new Border { Child = weekPanel, Margin = new Thickness(40, 0, 0, 0), MinWidth = 220 };
 
             var grid = new Grid();
             grid.ColumnDefinitions.Add(new ColumnDefinition { Width = GridLength.Auto });
@@ -668,7 +1028,6 @@ namespace TimeTracker
                 c.Btn.Content = on ? "■  Stop" : "▶  Start";
                 c.Btn.Background = Theme.B(on ? "#da3633" : "#238636");
                 c.Btn.BorderBrush = Theme.B(on ? "#f85149" : "#2ea043");
-                c.Box.BorderBrush = on ? Theme.B(Theme.Hex(c.A.Color)) : Theme.Border;
                 c.Timer.Foreground = on ? Theme.Text : Theme.Muted;
                 if (!on) c.Timer.Text = "00:00:00";
             }
@@ -772,6 +1131,107 @@ namespace TimeTracker
                     suspended = false;
                 }
             }));
+        }
+
+        // ---- gmail inbox
+
+        public static void OpenUrl(string url)
+        {
+            try { Process.Start(new ProcessStartInfo(url) { UseShellExecute = true }); } catch { }
+        }
+
+        void OpenGmailDialog()
+        {
+            var dlg = new GmailDialog(gmailUser) { Owner = this };
+            if (dlg.ShowDialog() != true) return;
+            if (dlg.Disconnect)
+            {
+                try { Gmail.DeleteCredentials(); } catch { }
+                gmailUser = gmailPass = null;
+            }
+            else
+            {
+                try { Gmail.SaveCredentials(dlg.User, dlg.Pass); } catch { }
+                gmailUser = dlg.User;
+                gmailPass = dlg.Pass;
+            }
+            mail = null;
+            RenderMail();
+            CheckMail();
+        }
+
+        void CheckMail()
+        {
+            if (gmailUser == null || mailBusy) return;
+            mailBusy = true;
+            string u = gmailUser, p = gmailPass;
+            Task.Factory.StartNew(() => Gmail.Fetch(u, p, 6)).ContinueWith(t => Dispatcher.BeginInvoke(new Action(() =>
+            {
+                mailBusy = false;
+                if (u != gmailUser || p != gmailPass) { CheckMail(); return; }
+                mail = t.Result;
+                RenderMail();
+            })));
+        }
+
+        void RenderMail()
+        {
+            bool connected = gmailUser != null;
+            mailBtn.Content = !connected ? "✉  Gmail verbinden" : (mail == null || mail.Error != null ? "✉  –" : "✉  " + mail.Unread);
+            mailBtn.ToolTip = connected ? gmailUser + " – klicken zum Ändern/Trennen" : null;
+            mailBox.Visibility = connected ? Visibility.Visible : Visibility.Collapsed;
+            if (!connected) { mailBox.Child = null; return; }
+
+            var sp = new StackPanel();
+            var head = new DockPanel { Margin = new Thickness(0, 0, 0, 6), LastChildFill = true };
+            var refresh = new Button { Content = "↻", FontSize = 13, Padding = new Thickness(8, 2, 8, 2), Background = Brushes.Transparent, BorderBrush = Brushes.Transparent, Foreground = Theme.Muted, ToolTip = "Jetzt aktualisieren" };
+            refresh.Click += (s, e) => CheckMail();
+            DockPanel.SetDock(refresh, Dock.Right);
+            head.Children.Add(refresh);
+
+            bool failed = mail != null && mail.Error != null;
+            var status = new TextBlock
+            {
+                Text = mail == null ? "lädt …" : failed ? mail.Error : "aktualisiert " + mail.Checked.ToString("HH:mm"),
+                FontSize = 12, Foreground = failed ? Theme.B("#f85149") : Theme.Muted, VerticalAlignment = VerticalAlignment.Center
+            };
+            DockPanel.SetDock(status, Dock.Right);
+            head.Children.Add(status);
+
+            var title = new StackPanel { Orientation = Orientation.Horizontal };
+            title.Children.Add(new TextBlock { Text = "Posteingang", FontSize = 15, FontWeight = FontWeights.SemiBold });
+            if (mail != null && !failed)
+                title.Children.Add(new TextBlock { Text = mail.Unread == 0 ? "keine ungelesenen Mails" : mail.Unread + " ungelesen", FontSize = 12, Foreground = Theme.Muted, Margin = new Thickness(10, 0, 0, 0), VerticalAlignment = VerticalAlignment.Center });
+            head.Children.Add(title);
+            sp.Children.Add(head);
+
+            if (mail != null && !failed)
+            {
+                foreach (var m in mail.Items)
+                {
+                    var row = new Grid();
+                    row.ColumnDefinitions.Add(new ColumnDefinition { Width = new GridLength(16) });
+                    row.ColumnDefinitions.Add(new ColumnDefinition { Width = new GridLength(220) });
+                    row.ColumnDefinitions.Add(new ColumnDefinition { Width = new GridLength(1, GridUnitType.Star) });
+                    row.ColumnDefinitions.Add(new ColumnDefinition { Width = GridLength.Auto });
+                    var dot = new Ellipse { Width = 6, Height = 6, Fill = Theme.B("#58a6ff"), VerticalAlignment = VerticalAlignment.Center };
+                    var from = new TextBlock { Text = m.From, FontSize = 13, FontWeight = FontWeights.SemiBold, TextTrimming = TextTrimming.CharacterEllipsis, Margin = new Thickness(0, 0, 12, 0) };
+                    var subject = new TextBlock { Text = m.Subject, FontSize = 13, TextTrimming = TextTrimming.CharacterEllipsis };
+                    string when = m.Date == DateTime.MinValue ? "" : m.Date.Date == DateTime.Today ? m.Date.ToString("HH:mm") :
+                                  m.Date.Year == DateTime.Today.Year ? m.Date.ToString("d. MMM", Fmt.De) : m.Date.ToString("dd.MM.yyyy");
+                    var time = new TextBlock { Text = when, FontSize = 12, Foreground = Theme.Muted, Margin = new Thickness(12, 0, 0, 0), VerticalAlignment = VerticalAlignment.Center };
+                    Grid.SetColumn(from, 1); Grid.SetColumn(subject, 2); Grid.SetColumn(time, 3);
+                    row.Children.Add(dot); row.Children.Add(from); row.Children.Add(subject); row.Children.Add(time);
+
+                    var rb = new Border { Child = row, Padding = new Thickness(8, 5, 8, 5), CornerRadius = new CornerRadius(6), Background = Brushes.Transparent, Cursor = Cursors.Hand, ToolTip = "In Gmail öffnen" };
+                    string url = m.Url;
+                    rb.MouseEnter += (s, e) => rb.Background = Theme.Track;
+                    rb.MouseLeave += (s, e) => rb.Background = Brushes.Transparent;
+                    rb.MouseLeftButtonUp += (s, e) => OpenUrl(url);
+                    sp.Children.Add(rb);
+                }
+            }
+            mailBox.Child = sp;
         }
 
         // ---- overlays (one per monitor, top right)
